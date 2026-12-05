@@ -20,7 +20,15 @@ skipped; pass --force to rebuild.
 Downloads ESA WorldCover 2021 v200 tiles intersecting the tile's bbox (public AWS S3,
 no auth; the world is split into 3x3 deg tiles named by SW corner, e.g. N09W075; only
 land tiles are published so ocean tiles 404 and are skipped), downsamples each with
-class-preserving mode resampling, and merges to one EPSG:4326 GeoTIFF per tile.
+nearest-neighbour sampling, and merges to one EPSG:4326 GeoTIFF per tile.
+
+Nearest, not mode (changed 2026-12-02): mode keeps the majority class of each coarse
+pixel, which erases small patches in mixed landscapes. Against the raw 10 m tiles it cut
+the eligible (non-excluded) share from 2.9 % to 1.2 % on a Japanese tile (N36E138), from
+3.6 % to 2.0 % in Malaysia and 6.4 % to 4.4 % in Thailand, and shrank built-up (the
+rooftop proxy and the PV setback base) by 5-33 %. Nearest takes one 10 m sample per
+coarse pixel, so class shares stay unbiased; the pixel pattern is noisier, which does
+not matter at the ~30 km cutout scale.
 
 DECIMATE scales with tile size so the merged raster stays a reasonable size: small
 tiles (south_asia, philippines, png) keep ~100 m, the big ones (australia, east_asia,
@@ -129,10 +137,10 @@ def download(url, dst, retries=5):
 
 def downsampled_dataset(path, decimate):
     """Open a tile and return an in-memory dataset decimated by `decimate` using
-    mode resampling (majority class per coarse cell)."""
+    nearest-neighbour sampling (unbiased class shares, see the module docstring)."""
     with rasterio.open(path) as src:
         h, w = max(src.height // decimate, 1), max(src.width // decimate, 1)
-        data = src.read(1, out_shape=(h, w), resampling=Resampling.mode)
+        data = src.read(1, out_shape=(h, w), resampling=Resampling.nearest)
         transform = src.transform * src.transform.scale(src.width / w, src.height / h)
         profile = src.profile.copy()
         profile.update(height=h, width=w, transform=transform, driver="GTiff")

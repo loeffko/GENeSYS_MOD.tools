@@ -16,7 +16,12 @@ offshore potential. This script writes land-only polygons instead:
      same country's buffered zone. This reproduces the scope of the original file, which
      dropped New Zealand's parts across the antimeridian (Chatham Islands, Kermadec
      Islands) and the Senkaku islets that the buffered file leaves to the median split.
-     Every other island is kept.
+     Remote islands in REMOTE_DROP are dropped too (decision 2026-12-02): Macquarie and
+     Lord Howe (AU), Minami-Torishima (JP) and the subantarctic Snares, Auckland,
+     Campbell, Antipodes and Bounty Islands (NZ). They are reserves with no RES potential
+     but set the tile cutout boxes: without them the australia box shrinks ~32 %, east_asia
+     ~24 % and new_zealand ~11 % (fewer ERA5 cells to download). Their EEZ stays in
+     eez_apac.geojson; it just lies outside every cutout. Every other island is kept.
   3. Singapore override (OVERRIDE_FROM_EEZ): Natural Earth's Singapore is a 40-vertex
      outline of 511 km2 that misses Jurong Island, Tuas, Senoko, Pulau Tekong and Ubin.
      Its land is taken instead as the buffered SG zone minus the Marine Regions EEZ v12
@@ -63,6 +68,13 @@ SIMPLIFY_TOL = 0.001   # degrees (~110 m), shapely.coverage_simplify (Visvalinga
                        # 0.1-0.275 deg cutout cells and the 100-300 m WorldCover rasters
 GRID = 1e-6            # coordinate snapping grid (degrees) before writing
 MIN_PART_KM2 = 0.0     # keep every island (no area filter)
+# region -> (minx, miny, maxx, maxy) of the area the kept land must lie in; a land part
+# whose representative point falls outside it is dropped (see the module docstring)
+REMOTE_DROP = {
+    "AU": (100.0, -44.0, 155.0, 0.0),      # drops Macquarie (54.6S) and Lord Howe (159.1E)
+    "JP": (120.0, 20.0, 150.0, 50.0),      # drops Minami-Torishima (154.0E)
+    "NZ": (160.0, -47.5, 180.0, -30.0),    # drops Snares, Auckland, Campbell, Antipodes, Bounty
+}
 
 
 def parts(g):
@@ -98,6 +110,10 @@ def main():
         g = shapely.make_valid(unary_union(ne.loc[ne["iso_a2"] == c, "geometry"].values))
         keep = [p for p in parts(g) if p.geom_type == "Polygon" and p.intersects(row.geometry)]
         drop = [p for p in parts(g) if p.geom_type == "Polygon" and not p.intersects(row.geometry)]
+        if c in REMOTE_DROP:
+            area = shapely.box(*REMOTE_DROP[c])
+            drop += [p for p in keep if not area.contains(p.representative_point())]
+            keep = [p for p in keep if area.contains(p.representative_point())]
         if drop:
             dropped[c] = [tuple(round(v, 2) for v in p.representative_point().coords[0]) for p in drop]
         land[c] = unary_union(keep)
@@ -135,7 +151,7 @@ def main():
     print(f"columns : {list(out.columns)}  (iso_a2 present: {'iso_a2' in out.columns})")
     print(f"bounds  : {tuple(round(b, 2) for b in out.total_bounds)}")
     print(f"invalid : {int((~out.is_valid).sum())}")
-    print(f"dropped land parts outside the buffered scope: {dropped}")
+    print(f"dropped land parts (outside the buffered scope or REMOTE_DROP): {dropped}")
     print(f"regions : {list(out['region'])}")
 
 

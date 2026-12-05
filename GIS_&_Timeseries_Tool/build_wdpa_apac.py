@@ -28,11 +28,38 @@ done locally instead of over many small HTTP range requests, so it is both faste
 and more predictable here. Still filtered to:
   1. the APAC hub bbox (fel_APAC_regions.geojson bounds, padded), and
   2. the strict-protection IUCN tier (Ia/Ib/II) - the same tier the land/offshore
-     excluder queries use.
+     excluder queries use - plus two fallbacks for sites without an IUCN category
+     (BASIS column):
+     - "national_unreported": a NATIONAL designation with IUCN_CAT Not Reported /
+       Not Assigned whose name is a strict-type designation (national park, nature /
+       natural reserve, natural park, wildlife reserve or sanctuary, game reserve or
+       refuge, wilderness, strict reserve, or the generic "(National) Protected Area"),
+       UNRESOLVED_DESIG_RE. Several countries report no IUCN categories at all: with
+       Ia/Ib/II only, Papua New Guinea, Timor-Leste and North Korea had no protected
+       land (Oct2026 release).
+     - "world_heritage": natural or mixed World Heritage sites (international, IUCN
+       Not Applicable; the only WDPA entry for North Korea).
+     Left out on purpose: Ramsar sites, UNESCO biosphere reserves (their transition
+     zones hold towns and farms), multi-use marine protected areas, PNG's
+     community-run Wildlife Management Areas, forest and watershed reserves, and
+     among the national-name matches: buffer zones (NAME_ENG contains "buffer", e.g.
+     Tubbataha Reefs Buffer, 3,538 km2) and the sites in FALLBACK_DROP_NAMES (Palawan
+     Game Refuge and Bird Sanctuary, a 1967 blanket proclamation over most of the
+     island, towns included). IUCN III-VI sites are not kept, so a wildlife sanctuary
+     reported as IV (Cambodia, Myanmar) is dropped while one with no category is kept.
+  3. WDPA point records (sites without a boundary, with a reported area REP_AREA) that
+     pass the same rule are kept as circles of that area (Protected Planet's own
+     practice): North Korea's 9 national parks exist only as points.
+Sites with STATUS 'Proposed' are kept (e.g. Australian reserve additions awaiting
+gazettal, Thai proposed national parks): they are managed or bought for conservation.
+Polygons and points are limited to the hub countries' ISO3 codes (plus Christmas Island,
+Cocos and Norfolk Island), so neighbours inside the bbox (India, China, Palau...) are not
+carried along.
 Output is a GeoPackage (binary, spatially indexed), matching build_wdpa_europe.py.
 
 Schema written (matches wdpa_india.geojson / wdpa_europe.gpkg): NAME_ENG, DESIG_ENG,
-IUCN_CAT, REALM, STATUS.
+IUCN_CAT, REALM, STATUS, plus ISO3, BASIS (iucn_strict / national_unreported /
+world_heritage) and FROM_POINT (True = circle from a point record).
 """
 import os
 import re
@@ -40,6 +67,8 @@ import time
 import zipfile
 import requests
 import geopandas as gpd
+import numpy as np
+import pandas as pd
 from shapely.geometry import box
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,6 +81,16 @@ REGIONS = os.path.join(GEODATA, "regions", "fel_APAC_regions.geojson")
 
 BUCKET = "https://d1gam3xoknrgr2.cloudfront.net/"
 STRICT_IUCN = ("Ia", "Ib", "II")          # strict-protection tier kept at build time
+UNREPORTED_IUCN = ("Not Reported", "Not Assigned")
+# national designations kept when no IUCN category is reported (see module docstring)
+UNRESOLVED_DESIG_RE = re.compile(
+    r"national park|nature reserve|natural reserve|natural park|wildlife reserve|"
+    r"sanctuary|game reserve|game refuge|wilderness|\bstrict\b|^(national )?protected area$",
+    re.IGNORECASE)
+# national-name matches dropped by name (see module docstring)
+FALLBACK_DROP_NAMES = ("Palawan Game Refuge and Bird Sanctuary",)
+EXTRA_ISO3 = ("CXR", "CCK", "NFK")        # AU territories in the EEZ file (no tile)
+WORLD_HERITAGE = "World Heritage Site (natural or mixed)"
 HUB_BBOX_PAD = 1.0                        # degrees padded onto the hub geojson bounds
 GLOBAL_PACK_RE = re.compile(r"^current/WDPA_WDOECM_\w+_Public_[Gg]lobal_[0-9a-f]{32,}\.zip$")
 
@@ -161,7 +200,43 @@ def normalise(gdf):
     out["IUCN_CAT"] = gdf[iucn] if iucn else None
     out["STATUS"] = gdf[status] if status else None
     out["REALM"] = gdf[realm] if realm else "Terrestrial"
-    return out[["NAME_ENG", "DESIG_ENG", "IUCN_CAT", "REALM", "STATUS", "geometry"]]
+    out["ISO3"] = gdf[cols["ISO3"]] if "ISO3" in cols else None
+    out["BASIS"] = gdf["BASIS"] if "BASIS" in gdf.columns else "iucn_strict"
+    return out[["NAME_ENG", "DESIG_ENG", "IUCN_CAT", "REALM", "STATUS", "ISO3", "BASIS",
+                "geometry"]]
+
+
+def basis(row):
+    """Why a site is kept (None = dropped); see the module docstring."""
+    if row["IUCN_CAT"] in STRICT_IUCN:
+        return "iucn_strict"
+    if row["DESIG_ENG"] == WORLD_HERITAGE:
+        return "world_heritage"
+    name = str(row.get("NAME_ENG") or "")
+    if (row["IUCN_CAT"] in UNREPORTED_IUCN and row.get("DESIG_TYPE") == "National"
+            and UNRESOLVED_DESIG_RE.search(str(row["DESIG_ENG"] or ""))
+            and "buffer" not in name.lower() and name not in FALLBACK_DROP_NAMES):
+        return "national_unreported"
+    return None
+
+
+def in_hub(iso3, codes):
+    """ISO3 of a WDPA site can list several countries ('AUS;NFK')."""
+    return any(c.strip() in codes for c in str(iso3 or "").split(";"))
+
+
+def points_to_circles(pts):
+    """Point records -> circles of their reported area (km2), each drawn in its own
+    azimuthal equidistant projection so the area is right at any latitude."""
+    pts = pts[pd.to_numeric(pts["REP_AREA"], errors="coerce") > 0].copy()
+    geoms = []
+    for geom, km2 in zip(pts.geometry, pts["REP_AREA"].astype(float)):
+        p = geom.geoms[0] if geom.geom_type == "MultiPoint" else geom
+        aeqd = f"+proj=aeqd +lat_0={p.y} +lon_0={p.x} +datum=WGS84 +units=m"
+        c = gpd.GeoSeries([p], crs="EPSG:4326").to_crs(aeqd).buffer(
+            np.sqrt(km2 * 1e6 / np.pi), 64).to_crs("EPSG:4326").iloc[0]
+        geoms.append(c)
+    return gpd.GeoDataFrame(pts.drop(columns="geometry"), geometry=geoms, crs="EPSG:4326")
 
 
 def main():
@@ -170,22 +245,49 @@ def main():
     hub_bbox = (minx - HUB_BBOX_PAD, miny - HUB_BBOX_PAD, maxx + HUB_BBOX_PAD, maxy + HUB_BBOX_PAD)
     print(f"APAC hub bbox: {tuple(round(b, 2) for b in hub_bbox)}")
 
-    key = find_global_pack()
-    print(f"found current global pack: {key}")
-    pack = fetch_global_pack(key)
+    cached = os.path.join(TMPDIR, "WDPA_Global.zip")
+    if os.path.exists(cached) and os.path.getsize(cached) > 1_000_000_000:
+        # a complete pack is on disk: use it (the bucket listing changes between
+        # releases and does not always show the global pack); delete it to refresh
+        print(f"using cached global pack {cached} (delete it to fetch the current release)")
+        pack = cached
+    else:
+        key = find_global_pack()
+        print(f"found current global pack: {key}")
+        pack = fetch_global_pack(key)
 
     gdb_entry = find_gdb_entry(pack)
     vpath, layer = gdb_poly_layer_name(pack, gdb_entry)
     print(f"gdb: {gdb_entry}  polygon layer: {layer}")
 
-    where = "IUCN_CAT IN ('" + "','".join(STRICT_IUCN) + "')"
+    where = ("IUCN_CAT IN ('" + "','".join(STRICT_IUCN + UNREPORTED_IUCN) + "')"
+             f" OR DESIG_ENG = '{WORLD_HERITAGE}'")
     print(f"reading (bbox + where={where}) from local pack ...")
+    codes = set(regions["country_iso3"]) | set(EXTRA_ISO3)
     g = gpd.read_file(vpath, layer=layer, bbox=hub_bbox, where=where)
-    print(f"read {len(g)} strict-tier polygons in the hub bbox")
+    g = g[g["ISO3"].map(lambda v: in_hub(v, codes))]
+    g["BASIS"] = g.apply(basis, axis=1)
+    g = g[g["BASIS"].notna()].to_crs("EPSG:4326")
+    g["FROM_POINT"] = False
+    print(f"kept {len(g)} polygons of hub countries: {g['BASIS'].value_counts().to_dict()}")
     if g.empty:
         raise SystemExit("no strict-tier WDPA polygons read in the APAC hub bbox")
 
-    merged = normalise(g).to_crs("EPSG:4326")
+    import fiona
+    point_layer = next((n for n in fiona.listlayers(vpath) if "_point_" in n.lower()), None)
+    if point_layer:
+        pts = gpd.read_file(vpath, layer=point_layer, bbox=hub_bbox, where=where)
+        pts = pts[pts["ISO3"].map(lambda v: in_hub(v, codes))]
+        pts["BASIS"] = pts.apply(basis, axis=1)
+        pts = points_to_circles(pts[pts["BASIS"].notna()].to_crs("EPSG:4326"))
+        pts["FROM_POINT"] = True
+        print(f"kept {len(pts)} point records as circles (km2 per ISO3): "
+              f"{pts.groupby('ISO3')['REP_AREA'].sum().round(0).to_dict()}")
+        g = pd.concat([g, pts], ignore_index=True)
+        g = gpd.GeoDataFrame(g, geometry="geometry", crs="EPSG:4326")
+
+    merged = normalise(g)
+    merged["FROM_POINT"] = g["FROM_POINT"].values
     merged = merged[merged.intersects(box(*hub_bbox))].copy()
 
     if os.path.exists(OUT):
@@ -195,6 +297,7 @@ def main():
           f"{os.path.getsize(OUT)/1e6:.1f} MB")
     print("REALM counts:", merged["REALM"].value_counts().to_dict())
     print("IUCN_CAT counts:", merged["IUCN_CAT"].value_counts().to_dict())
+    print("BASIS counts:", merged["BASIS"].value_counts().to_dict())
 
 
 if __name__ == "__main__":

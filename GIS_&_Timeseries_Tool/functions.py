@@ -1746,6 +1746,18 @@ def equal_area_crs(shapes):
 PV_CAP_PER_SQKM = 79.2
 
 
+def _region_share(value, regions):
+    """A land share (pv/wind_percent_land_available) per row: a scalar for every region,
+    or a dict {region: share} with an optional "default" for regions not listed."""
+    if not isinstance(value, dict):
+        return value
+    regions = pd.Series(regions).astype(str)
+    missing = sorted(set(regions) - set(value)) if "default" not in value else []
+    if missing:
+        raise ValueError(f"land share dict has no entry (and no 'default') for regions {missing}")
+    return regions.map(lambda r: value.get(r, value.get("default"))).astype(float).values
+
+
 def calculate_capacity_potentials(cutout=None,coords_onshore=None,AvailabilityMatrix=None,AvailabilityMatrix_Rooftop=None,AvailabilityMatrix_Wind=None,pv_cap_per_sqkm=PV_CAP_PER_SQKM,pv_percent_land_available=0.03,wind_cap_per_sqkm=27,wind_percent_land_available=0.03,rooftop_cap_per_sqkm=100,rooftop_percent_area_available=0.2,area_crs=None,rooftop_shares=None):
     # rooftop_shares: optional split of the rooftop potential into 'Rooftop Capacity
     # {segment} [GW]' columns, matching the segments of pv_rooftop_capacity_factors.
@@ -1773,6 +1785,9 @@ def calculate_capacity_potentials(cutout=None,coords_onshore=None,AvailabilityMa
     merged_df = merged_df.merge(availability_wind_df, on=['y', 'x'], how='inner')
     merged_df = merged_df.merge(area, on=['y', 'x'], how='inner')
 
+    # a share may be one value or {region: share, "default": share} (_region_share)
+    pv_percent_land_available = _region_share(pv_percent_land_available, merged_df["region"])
+    wind_percent_land_available = _region_share(wind_percent_land_available, merged_df["region"])
     merged_df["Suitable Area PV [km²]"] = merged_df["Area [km²]"] * merged_df["availability"] * pv_percent_land_available
     merged_df["Suitable Area Wind [km²]"] = merged_df["Area [km²]"] * merged_df["availability wind"] * wind_percent_land_available
     merged_df["Suitable Area Rooftops [km²]"] = merged_df["Area [km²]"] * merged_df["availability rooftop"] * rooftop_percent_area_available
@@ -2130,7 +2145,7 @@ def _split_capacity_by_category(coords_cat, cutout, cap_per_sqkm, percent_availa
             .to_crs(area_crs or equal_area_crs(cutout.grid)).area / 1e6).rename("area_km2")
     df = coords_cat.merge(area.reset_index(), on=["y", "x"], how="left")
     df["cap_gw"] = (df["area_km2"] * df["availability"]
-                    * cap_per_sqkm * percent_available / 1000)
+                    * cap_per_sqkm * _region_share(percent_available, df["region"]) / 1000)
     wide = df.pivot_table(index="region", columns="category", values="cap_gw",
                           aggfunc="sum", observed=True)
     # keep a consistent inf/avg/opt column order where present
@@ -3139,6 +3154,8 @@ def run_batch_by_tile(tiles, geo_file, timeframe, filename,
                                  excluder = land excluder + these extra no-build layers.
       - pv_exclude_codes       : extra raster values excluded for utility PV only
                                  (e.g. forest); wind keeps land_exclude_codes.
+      - wind_exclude_codes     : extra raster values excluded for onshore wind only
+                                 (e.g. cropland where PV may use it but wind may not).
       - pv_buffered_codes / pv_code_buffer : raster values (e.g. built-up) excluded
                                  for PV with a buffer in metres around them.
                                  Either PV key gives wind its own plain land excluder.
@@ -3417,7 +3434,7 @@ def run_batch_by_tile(tiles, geo_file, timeframe, filename,
                          protected_buffer=spec.get("protected_buffer", 0))
             # PV may exclude more than wind (pv_exclude_codes, a buffer around
             # pv_buffered_codes); wind then gets the plain land excluder.
-            pv_only = bool(spec.get("pv_exclude_codes")
+            pv_only = bool(spec.get("pv_exclude_codes") or spec.get("wind_exclude_codes")
                            or (spec.get("pv_buffered_codes") and spec.get("pv_code_buffer")))
             tile_excluder = make_land_excluder(
                 spec["land_raster"],
@@ -3429,7 +3446,9 @@ def run_batch_by_tile(tiles, geo_file, timeframe, filename,
                 crs=_crs, raster_crs=_declared)
             if pv_only or spec.get("wind_extra_layers"):
                 tile_wind_excluder = make_land_excluder(
-                    spec["land_raster"], spec["land_exclude_codes"], **_land)
+                    spec["land_raster"],
+                    list(spec["land_exclude_codes"]) + list(spec.get("wind_exclude_codes") or []),
+                    **_land)
                 add_exclusion_layers(tile_wind_excluder, spec.get("wind_extra_layers"))
 
         # --- GIS potentials (memory-safe per region inside) ---

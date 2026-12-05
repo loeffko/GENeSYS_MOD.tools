@@ -61,7 +61,20 @@ ISO2 = {
 }
 
 
+# Overlapping claims go to the country that administers the area, not to the first
+# claimant (ISO_SOV1): the Kuril sea is Russian-administered (RU = no hub region, so its
+# cells belong to no tile; it was coded JP before, 213,723 km2), Liancourt Rocks / Dokdo
+# Korean. Joint regimes keep ISO_TER1 (KR-JP joint zone -> KR, Torres Strait -> PG). The
+# Senkaku claim (ISO_SOV1 TWN) is not in the query at all.
+CLAIM_OWNER = {
+    "Overlapping claim Kuril Islands: Japan / Russia": "RU",
+    "Overlapping claim Liancourt Rocks: Japan / South Korea": "KR",
+}
+
+
 def owner(row):
+    if row.get("GEONAME") in CLAIM_OWNER:
+        return CLAIM_OWNER[row["GEONAME"]]
     code = row["ISO_TER1"] if row.get("ISO_TER1") else row["ISO_SOV1"]
     return ISO2.get(code, code)   # far territories are clipped away below
 
